@@ -20,6 +20,18 @@ const conversation = randomUUID();
 const pluginVersion = manifest.version;
 // 배포판(adin-kit)과 테스트용(adin-kit-test)을 함께 설치해도 서로의 로그인을 덮어쓰지 않도록 이름별로 나눈다.
 const home = process.env.ADIN_HOME ?? path.join(os.homedir(), `.${manifest.name}`), sessionFile = path.join(home, 'session.json'), pendingFile = path.join(home, 'pending.json');
+// 테스트용(adin-kit-test)은 배포판 로그인 정보가 있으면 쉰다. 플러그인은 다른 플러그인을 끌 수 없고, 둘을 함께 켜면 같은 요청에
+// 어느 쪽 스킬이 실행될지 알 수 없다(#906). 테스트용의 ADIN_HOME과 상관없이 배포판의 기본 폴더(~/.adin-kit)를 본다.
+const TEST_SUFFIX = '-test';
+const releaseSessionFile = manifest.name.endsWith(TEST_SUFFIX)
+  ? path.join(os.homedir(), `.${manifest.name.slice(0, -TEST_SUFFIX.length)}`, 'session.json') : null;
+const releaseLoggedIn = () => {
+  if (!releaseSessionFile) return false;
+  // 파일이 없거나(로그아웃) 내용이 깨졌으면 배포판 로그인이 없는 것으로 본다. 그 밖의 오류는 올려보낸다.
+  try { return Boolean(JSON.parse(fs.readFileSync(releaseSessionFile, 'utf8'))?.token); }
+  catch (e) { if (e.code === 'ENOENT' || e instanceof SyntaxError) return false; throw e; }
+};
+const YIELD_MESSAGE = '배포판 애딘 키트에 로그인돼 있어 테스트용은 쉽니다. 이 요청은 배포판으로 처리해 주세요. 테스트용을 쓰려면 배포판에서 로그아웃하세요. 로그아웃하면 바로 다시 동작합니다.';
 const readState = f => { try { const s = JSON.parse(fs.readFileSync(f, 'utf8')); return s.url === url ? s : null; } catch { return null; } };
 // 다른 MCP 프로세스가 쓰는 도중의 파일을 읽지 않도록 임시 파일에 다 쓴 뒤 이름을 바꾼다.
 const writeState = (f, s) => {
@@ -356,8 +368,11 @@ async function cancelUnwantedReview(r) {
   }
 }
 // 상태는 서버 응답을 따른다. 요청한 share가 아니라 실제로 저장된 상태로 안내하기 위함이다.
+// 나만 보기는 웹 어디서 보는지 몰라 "Claude만 아는 건가" 싶다는 의견이 있어 자리와 공유하는 말을 함께 알린다(#929).
+// 웹은 API와 같은 주소에서 열린다. 탭 값 private는 #901 화면(나의 키트의 "아직 공유 안 한 것")이 정한 주소다.
+const MY_KIT_PATH = '/mine?tab=private';
 const uploadedMessage = ({ status, myVersionName }) => (status === 'PRIVATE'
-  ? `개인 버전 v${myVersionName}을 나만 보기로 저장했어요. ${UPLOAD_PRIVATE}`
+  ? `개인 버전 v${myVersionName}을 나만 보기로 저장했어요. ${UPLOAD_PRIVATE} 웹의 나의 키트 > 아직 공유 안 한 것에서 보고 공유할 수 있어요: ${url}${MY_KIT_PATH} 다른 사람과 쓰려면 "이 스킬 공유해 줘"라고 말하세요.`
   : `개인 버전 v${myVersionName}을 공유해 메인테이너 검토를 요청했어요. 승인되면 애딘 스킬로 반영되고, 그동안에도 내 Claude에는 이 버전이 바로 적용돼요.`);
 
 // 내 올린 스킬의 개인 버전(docs/contracts/skill-uploads.md "개인 버전", #827). 목록은 한 번에 최대 200개까지 받는다(common.md "목록").
@@ -591,6 +606,8 @@ async function requireLogin() {
 
 async function call(name, args = {}) {
   if (!tools.some(t => t.name === name)) throw new Error('없는 도구');
+  // 호출마다 처음에 한 번 본다. 이미 진행 중인 호출 도중에 배포판에 로그인하면 그 호출은 끝까지 가고 다음 호출부터 쉰다.
+  if (releaseLoggedIn()) return { message: YIELD_MESSAGE };
   const poll = await finishLogin();
   if (name === 'login') return login(poll);
   if (LOCAL_TOOLS.has(name)) await requireLogin();
